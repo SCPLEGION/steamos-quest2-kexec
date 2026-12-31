@@ -10,7 +10,7 @@
 #   ./quest2.sh grow     make that file 64 GB (or Q2_DISK_GB) large; everything in SteamOS stays
 #   ./quest2.sh app      after install: put an app on the headset that starts SteamOS without the PC
 #   ./quest2.sh vr       start SteamVR (SteamOS is already running)
-#   ./quest2.sh hz 90    refresh rate of the screen: 72 (the default, the most time per picture), 90 or 120; restarts SteamVR
+#   ./quest2.sh hz 90    refresh rate of the screen: 72 (the default, the most time per picture) or 90; restarts SteamVR
 #   ./quest2.sh sharpen 50   sharpen the picture, 0 (off) to 100
 #   ./quest2.sh shell    open a root shell on the headset
 #   ./quest2.sh stop     shut the headset down cleanly and stop the servers on this PC
@@ -107,6 +107,10 @@ step_kernel() {
   quiet kernel git apply "$L72/patches/cdsp-bus-vote.patch"
   quiet kernel git apply "$L72/patches/dsc-one-slice-per-interface.patch"
   quiet kernel git apply "$L72/patches/keep-scaler-pipes.patch"
+  quiet kernel git apply "$L72/patches/adc5-lens-position.patch"
+  quiet kernel git apply "$L72/patches/gpu-undervolt.patch"
+  quiet kernel git apply "$L72/patches/dpu-sharpen.patch"
+  quiet kernel git apply "$L72/patches/dma-ram-check.patch"
   cp "$L72"/dts/* $Q/
   sed -i "s/\"oculus,hollywood-jdi\"/\"oculus,hollywood-$(panel)\"/" $Q/sm8250-oculus-hollywood.dts
   grep -q "\"oculus,hollywood-$(panel)\"" $Q/sm8250-oculus-hollywood.dts || die "could not set the display panel in the device tree"

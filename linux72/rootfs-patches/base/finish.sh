@@ -11,7 +11,9 @@ rm -f "$R"/usr/bin/*.orig "$R"/usr/bin/*.rej
 
 install -m 755 "$B"/q2camlive "$B"/q2blobs "$B"/q2ctltrack "$B"/q2kexec "$R/usr/bin/"
 for d in usr/local/bin/busybox usr/bin/busybox-q2 usr/bin/q2busybox usr/lib/q2/busybox; do install -D -m 755 "$B/busybox" "$R/$d"; done
-install -m 755 "$P"/base/files/{q2kmsg-udp,q2autovr,q2picture,q2offbutton,q2swap,q2vrtweaks} "$P"/audio/q2audio "$P"/cam/q2camae "$P"/radios/q2radios "$P"/led/q2ledctl "$R/usr/bin/"
+install -m 755 "$P"/base/files/{q2kmsg-udp,q2autovr,q2picture,q2offbutton,q2swap,q2vrtweaks,q2lens,q2gpu,q2perf} "$P"/audio/q2audio "$P"/cam/q2camae "$P"/radios/q2radios "$P"/led/q2ledctl "$R/usr/bin/"
+# two helper loops took 12 % of a core together; they only look for new processes and Android containers
+sed -i 's/^  sleep 5$/  sleep 15/' "$R/usr/bin/q2vraffinity"; sed -i 's/^  sleep 2$/  sleep 10/' "$R/usr/bin/q2leptonlog"
 install -m 755 "$B/libq2vrdisplay.so" "$B/driver_q2hmd.so" "$B/libq2vrtex.so" "$R/usr/share/q2vr/"    # with sharpening (q2picture); with the head pose of each frame; pictures for q2vrtweaks
 # each finished frame is turned to the newest head pose just before it is shown
 [ -e "$R/var/lib/q2/tw" ] || { mkdir -p "$R/var/lib/q2"; echo 1 > "$R/var/lib/q2/tw"; }
@@ -21,6 +23,8 @@ install -m 755 "$B/libq2vrdisplay.so" "$B/driver_q2hmd.so" "$B/libq2vrtex.so" "$
 mkdir -p "$R/var/lib/q2"; [ -e "$R/var/lib/q2/overlayq" ] || echo 1 > "$R/var/lib/q2/overlayq"
 # 72 Hz gives the GPU 13.9 ms per frame. Full resolution, and q2vrtweaks lowers it by itself while frames are late
 [ -e "$R/var/lib/q2/vrhz" ] || echo 72 > "$R/var/lib/q2/vrhz"; [ -e "$R/var/lib/q2/vrscale" ] || echo 1.0 > "$R/var/lib/q2/vrscale"
+# the last step to the screen at 75 % size, enlarged by the screen hardware (needs msm.dpu_use_planar_cac=0): 7.1 instead of 8.7 ms per frame; sharpening makes up for the softness
+[ -e "$R/var/lib/q2/panelscale" ] || echo 75 > "$R/var/lib/q2/panelscale"; [ -e "$R/var/lib/q2/sharpen" ] || echo 40 > "$R/var/lib/q2/sharpen"
 
 install -D -m 644 "$P/base/files/50-q2-volume.conf" "$R/etc/wireplumber/wireplumber.conf.d/50-q2-volume.conf"
 
@@ -33,7 +37,7 @@ for f in q2islandmount q2islandapex; do install -m 755 "$P/island/$f.py" "$R/usr
 
 mkdir -p "$U/multi-user.target.wants" "$U/sysinit.target.wants"
 for f in "$P"/base/units/*.service "$P"/camera/*.service "$P"/radios/*.service; do rm -f "$U/${f##*/}"; install -m 644 "$f" "$U/"; done
-for u in audio camae camd ctltrack radios telnet usb0 kmsgudp acm-shell buttons headtrack autovr offbutton swap vrtweaks; do ln -sfn "../q2-$u.service" "$U/multi-user.target.wants/q2-$u.service"; done
+for u in audio camae camd ctltrack radios telnet usb0 kmsgudp acm-shell buttons headtrack autovr offbutton swap vrtweaks lens gpu perf; do ln -sfn "../q2-$u.service" "$U/multi-user.target.wants/q2-$u.service"; done
 for u in usb0 kmsgudp acm-shell; do ln -sfn "../q2-$u.service" "$U/sysinit.target.wants/q2-$u.service"; done
 rm -f "$U"/multi-user.target.wants/q2-{vr,desktop}.service    # started by quest2.sh or q2-autovr
 
@@ -57,7 +61,7 @@ S=$R/var/lib/q2; mkdir -p "$S" "$R/var/log/q2"; rm -f "$S/nobuttons" "$S/novr"
 def() { [ -e "$S/$1" ] || printf '%s' "${2:-}" > "$S/$1"; }
 [ -e "$S/island72" ] || { rm -f "$S/island_off"; : > "$S/island72"; }    # earlier versions of this script switched Meta's tracker off
 for f in island_nopc noaudio nobt noautostart; do def $f; done    # parts of the 4.19 port that this kernel replaces
-def stayawake $'1\n'; def q2ht_camera $'0\n'; def vrhz $'90\n'; def eyeshift $'40\n'; def volkeys $'ipdmm\n'; def volmode $'shift\n'
+def stayawake $'1\n'; def q2ht_camera $'0\n'; def vrhz $'90\n'; def eyeshift $'0\n'; def volkeys $'volume\n'; def volmode $'shift\n'
 
 mkdir -p "$R/usr/lib/firmware/ath11k/QCA6390/hw2.0"
 install -m 644 "$F"/ath11k/* "$R/usr/lib/firmware/ath11k/QCA6390/hw2.0/"
