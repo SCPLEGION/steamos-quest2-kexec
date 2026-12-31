@@ -35,6 +35,19 @@ command -v adb >/dev/null || die "adb not installed"
 adb devices | grep -q 'device$' || die "no adb device (is Horizon booted? is the headset on USB?)"
 rsu id | grep -q 'uid=0' || die "no root on Horizon: get root first"
 echo "root OK"
+# The bootloader names the display panel; a panel must never be sent another one's commands, so the device trees must be made for it.
+PANEL=$(rsu 'cat /proc/cmdline' | tr ' ' '\n' | sed -n 's/^msm_drm\.dsi_display0=qcom,\(mdss_dsi_[A-Za-z0-9_]*\).*/\1/p' | head -1)
+case $PANEL in
+  mdss_dsi_jdi_nvt_4k_*) WANT_PANEL=oculus,hollywood-jdi-nvt ;;
+  mdss_dsi_jdi_4k_*)     WANT_PANEL=oculus,hollywood-jdi ;;
+  *) die "no driver for this headset's display panel (${PANEL:-name not found}); nothing was started" ;;
+esac
+ls "$B"/dtb/boot-*-fan.dtb >/dev/null 2>&1 || die "no device trees in the bundle"
+for f in "$B"/dtb/boot-*-fan.dtb; do
+  HAVE_PANEL=$(tr '\0' '\n' < "$f" | grep -a -o 'oculus,hollywood-jdi[a-z-]*$' | sort -u)
+  [ "$HAVE_PANEL" = "$WANT_PANEL" ] || die "$(basename "$f") is for the panel '${HAVE_PANEL:-?}', this headset has $PANEL; nothing was started"
+done
+echo "display panel: $PANEL, device trees match"
 
 step "3/8 Horizon prep: wake display, stop DSP/tracking services, drop caches, compact memory"
 adb shell "su -c 'am broadcast -a com.oculus.vrpowermanager.prox_close'" >/dev/null 2>&1; sleep 2
@@ -135,7 +148,8 @@ else
 step "8/8 Stage 1 -> NBD root -> Stage 2"
 # Stage 1's init runs /run/stage2.sh within a second of it becoming executable, so that file must only appear once the root is really mounted (otherwise
 # switch_root fails and the kernel panics). First: attach NBD and mount in the background. A btrfs log replay after an unclean shutdown can take minutes.
-$TN $HEAD 23 'busybox nbd-client 10.42.0.1 10809 /dev/nbd0
+# the client must survive the end of this telnet session
+$TN $HEAD 23 '(trap "" HUP INT TERM; exec setsid busybox nbd-client 10.42.0.1 10809 /dev/nbd0 </dev/null >/run/nbd.log 2>&1) &
 i=0; while [ "$(cat /sys/block/nbd0/size 2>/dev/null)" = 0 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
 mkdir -p /mnt/newroot; rm -f /run/rootok /run/stage2.sh
 setsid sh -c "mount -t btrfs -o rw /dev/nbd0 /mnt/newroot && : > /run/rootok" > /run/mnt.log 2>&1 &' 3 >/dev/null

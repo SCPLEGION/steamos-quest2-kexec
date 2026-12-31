@@ -1,0 +1,25 @@
+--- a/usr/bin/q2vrd
++++ b/usr/bin/q2vrd
+@@ -42,7 +42,7 @@
+   if [ -f $S/start ]; then
+     rm -f $S/start
+     # wait for the desktop's GPU panel path (SteamVR frames go through it)
+-    n=0; while [ $n -lt 60 ] && ! { [ -f /dev/shm/q2warp ] && pgrep -a -x q2blit | grep -q -- ' -G '; }; do sleep 1; n=$((n+1)); done
++    n=0; while [ $n -lt 60 ] && ! { [ -e /run/q2kms.ready ] || { [ -f /dev/shm/q2warp ] && pgrep -a -x q2blit | grep -q -- ' -G '; }; }; do sleep 1; n=$((n+1)); done
+     L "starting SteamVR"
+     N0=$(wc -l < "$CL" 2>/dev/null || echo 0)
+     ( k=0   # did Steam attach to this SteamVR?  (it can take ~1.5 min after Steam starts, desk-179)
+--- a/usr/bin/q2vrtest
++++ b/usr/bin/q2vrtest
+@@ -413,6 +413,11 @@
+   ( sleep 8; eval "$VRNS" /tmp/q2vrdash-run.sh > $LOGD/vrdash.txt 2>&1 ) &   # desk-179: was in the foreground (VR start waited 8 s)
+   L "dashboard: Oculus (right) / Menu (left) short press opens and closes the SteamVR dashboard (log: vrdash.txt)"
+ fi
++# "Tweaks" tab in the dashboard: picture and speed settings, changed while VR runs
++if [ -f /usr/bin/q2vrtweaks ]; then
++  sed -e "s#^exec ./vrserver --keepalive#while [ -e /tmp/q2vr/pid ]; do python3 /usr/bin/q2vrtweaks; sleep 2; done#" /tmp/q2vr-run.sh > /tmp/q2vrtweaks-run.sh; chmod 755 /tmp/q2vrtweaks-run.sh
++  ( sleep 12; eval "$VRNS" /tmp/q2vrtweaks-run.sh > $LOGD/vrtweaks.txt 2>&1 ) &
++fi
+ n=0; while [ $n -lt 16 ] && ! pgrep -u $U -x vrcompositor >/dev/null; do   # give vrserver a moment to start it itself
+   grep -a -q -i "startup complete\|Driver.*q2hmd.*loaded\|TrackedDeviceAdded" $LOGD/vrserver.txt 2>/dev/null && [ $n -ge 2 ] && break; sleep 0.5; n=$((n+1)); done
+ L "after $((n/2)) s: $(pgrep -a -u $U -f 'vrserver|vrcompositor|vrmonitor|vrdashboard|vrwebhelper' | cut -c1-80 | tr '\n' '|')"

@@ -1,0 +1,10 @@
+[Unit]
+Description=Quest 2: saves the settings of the Tweaks tab in SteamVR
+
+[Service]
+ExecStart=/usr/bin/q2vrtweaks --root
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

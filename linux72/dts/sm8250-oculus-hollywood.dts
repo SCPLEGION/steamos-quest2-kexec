@@ -351,7 +351,7 @@
 	status = "okay";
 
 	panel@0 {
-		compatible = "oculus,hollywood-jdi";
+		compatible = "oculus,hollywood-jdi";	/* quest2.sh changes this to the headset's own panel */
 		reg = <0>;
 
 		enable-gpios = <&tlmm 135 GPIO_ACTIVE_HIGH>;

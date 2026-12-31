@@ -11,12 +11,16 @@ rm -f "$R"/usr/bin/*.orig "$R"/usr/bin/*.rej
 
 install -m 755 "$B"/q2camlive "$B"/q2blobs "$B"/q2ctltrack "$B"/q2kexec "$R/usr/bin/"
 for d in usr/local/bin/busybox usr/bin/busybox-q2 usr/bin/q2busybox usr/lib/q2/busybox; do install -D -m 755 "$B/busybox" "$R/$d"; done
-install -m 755 "$P"/base/files/{q2kmsg-udp,q2autovr,q2picture,q2offbutton,q2swap} "$P"/audio/q2audio "$P"/cam/q2camae "$P"/radios/q2radios "$P"/led/q2ledctl "$R/usr/bin/"
-install -m 755 "$B/libq2vrdisplay.so" "$R/usr/share/q2vr/"    # with sharpening (q2picture)
-# SteamVR menus in high quality: the port's default (1, low) makes them blurry, and high costs only 0.3 ms of GPU time per frame
-mkdir -p "$R/var/lib/q2"; [ -e "$R/var/lib/q2/overlayq" ] || echo 3 > "$R/var/lib/q2/overlayq"
-# 72 Hz gives the GPU 13.9 ms per frame, which leaves room for a sharper picture: 1620x1736 per eye instead of 1440x1542 costs about 0.6 ms
-[ -e "$R/var/lib/q2/vrhz" ] || echo 72 > "$R/var/lib/q2/vrhz"; [ -e "$R/var/lib/q2/vrscale" ] || echo 1.27 > "$R/var/lib/q2/vrscale"
+install -m 755 "$P"/base/files/{q2kmsg-udp,q2autovr,q2picture,q2offbutton,q2swap,q2vrtweaks} "$P"/audio/q2audio "$P"/cam/q2camae "$P"/radios/q2radios "$P"/led/q2ledctl "$R/usr/bin/"
+install -m 755 "$B/libq2vrdisplay.so" "$B/driver_q2hmd.so" "$B/libq2vrtex.so" "$R/usr/share/q2vr/"    # with sharpening (q2picture); with the head pose of each frame; pictures for q2vrtweaks
+# each finished frame is turned to the newest head pose just before it is shown
+[ -e "$R/var/lib/q2/tw" ] || { mkdir -p "$R/var/lib/q2"; echo 1 > "$R/var/lib/q2/tw"; }
+# measured on a headset with the Novatek panel: the lower half of the picture is the left eye
+[ "$(cat "$F/panel" 2>/dev/null)" != jdi-nvt ] || [ -e "$R/var/lib/q2/eyeswap" ] || echo 1 > "$R/var/lib/q2/eyeswap"
+# SteamVR menus in low quality: high (3) is sharper, but took 2.9 ms of the 13.9 ms per frame with a menu open. The Tweaks tab changes it
+mkdir -p "$R/var/lib/q2"; [ -e "$R/var/lib/q2/overlayq" ] || echo 1 > "$R/var/lib/q2/overlayq"
+# 72 Hz gives the GPU 13.9 ms per frame. Full resolution, and q2vrtweaks lowers it by itself while frames are late
+[ -e "$R/var/lib/q2/vrhz" ] || echo 72 > "$R/var/lib/q2/vrhz"; [ -e "$R/var/lib/q2/vrscale" ] || echo 1.0 > "$R/var/lib/q2/vrscale"
 
 install -D -m 644 "$P/base/files/50-q2-volume.conf" "$R/etc/wireplumber/wireplumber.conf.d/50-q2-volume.conf"
 
@@ -29,7 +33,7 @@ for f in q2islandmount q2islandapex; do install -m 755 "$P/island/$f.py" "$R/usr
 
 mkdir -p "$U/multi-user.target.wants" "$U/sysinit.target.wants"
 for f in "$P"/base/units/*.service "$P"/camera/*.service "$P"/radios/*.service; do rm -f "$U/${f##*/}"; install -m 644 "$f" "$U/"; done
-for u in audio camae camd ctltrack radios telnet usb0 kmsgudp acm-shell buttons headtrack autovr offbutton swap; do ln -sfn "../q2-$u.service" "$U/multi-user.target.wants/q2-$u.service"; done
+for u in audio camae camd ctltrack radios telnet usb0 kmsgudp acm-shell buttons headtrack autovr offbutton swap vrtweaks; do ln -sfn "../q2-$u.service" "$U/multi-user.target.wants/q2-$u.service"; done
 for u in usb0 kmsgudp acm-shell; do ln -sfn "../q2-$u.service" "$U/sysinit.target.wants/q2-$u.service"; done
 rm -f "$U"/multi-user.target.wants/q2-{vr,desktop}.service    # started by quest2.sh or q2-autovr
 

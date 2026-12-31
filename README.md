@@ -10,12 +10,43 @@ SteamOS can run from a disk file on your PC, or from one large file on the heads
 > [!NOTE]
 > Most of the code and notes here were written with an AI coding agent, and tested on one headset.
 
+> [!NOTE]
+> This is a fork of [Raibatsu/steamos-quest2-kexec](https://github.com/Raibatsu/steamos-quest2-kexec), which did the hard part. It adds support for Quest 2 headsets with the **JDI-NVT display panel**, and the fixes listed below.
+
+## What this fork adds
+
+Quest 2 headsets were built with different display panels. The original project knows one of them (`jdi`). On a headset with the Novatek version (`jdi_nvt`), SteamOS started but the picture stayed black.
+
+| Change | Why |
+| :--- | :--- |
+| Panel driver for `jdi_nvt` | Its own start-up commands, timings for 72, 90 and 120 Hz, and backlight control |
+| `dsc-one-slice-per-interface.patch` | This panel decodes one compressed slice per link. The display driver cut the picture into four, and set a "split panel" bit that does not belong there, which showed as coloured noise |
+| `keep-scaler-pipes.patch` | Valve's kernel reserves all four scaler units for a Steam Frame feature that the Quest 2 lacks. Without them SteamVR has to draw every frame at the full panel size, which takes about 94 % of the GPU |
+| SteamVR headset driver built from source | The ready-made copy is older and does not pass on the head pose of a frame, so the picture could not be corrected for head movement and lagged behind |
+| "Tweaks" tab in the SteamVR menu (`q2vrtweaks`) | Resolution, menu quality, floor, eye distance, picture shift and head motion prediction change while VR runs. Refresh rate, output size and swapped eyes need a restart, which has its own button. While the tab is open, the other hand carries a resource monitor |
+| Automatic resolution | Part of `q2vrtweaks`: lowers the resolution while the GPU is late, and raises it again slowly |
+| SteamVR starts a minute sooner | The start service waited 60 seconds for a file that this kernel never makes |
+| The panel is checked before the start | `quest2.sh` reads the panel's name and builds for it. The start stops if the panel is unknown or the build is for another one: a panel must never get another panel's commands |
+| Boot animation instead of kernel messages | `linux72/splash`. The bar shows real stages. After 4 minutes the text console comes back, so that errors can be read. The kernel log still goes to the PC |
+| `extras/scp-os-bootanim` | A matching boot animation for Quest OS itself (a `.glb` file and the script that makes it) |
+
+**Which panel do I have?** With root on Quest OS:
+
+```bash
+adb shell "su -c 'cat /proc/cmdline'" | tr ' ' '\n' | grep dsi_display0
+```
+
+`mdss_dsi_jdi_nvt_4k...` and `mdss_dsi_jdi_4k...` are supported. Any other panel (Sharp, BOE) is refused.
+
+> [!IMPORTANT]
+> The changes were tested on one headset, with the `jdi_nvt` panel. The plain `jdi` panel is only known to build here; the original project was tested on it.
+
 ## Quick start
 
 With a Quest 2 that already has root on Quest OS, connected to a Linux PC by USB:
 
 ```bash
-git clone https://github.com/Raibatsu/steamos-quest2-kexec
+git clone https://github.com/SCPLEGION/steamos-quest2-kexec
 cd steamos-quest2-kexec
 ./quest2.sh
 ```
@@ -57,7 +88,7 @@ If the headset has less space free, the file gets smaller by itself. `Q2_DISK_GB
 | `./quest2.sh shell` | Open a root shell on the headset |
 | `./quest2.sh stop` | Shut down cleanly. Use this rather than pulling the cable |
 
-**Contents:** [What works](#what-works) · [How it works](#how-it-works) · [What you need](#what-you-need) · [Safety rules](#safety-rules) · [What the script does](#what-the-script-does) · [Troubleshooting](#troubleshooting) · [Working on the code](#working-on-the-code)
+**Contents:** [What this fork adds](#what-this-fork-adds) · [What works](#what-works) · [How it works](#how-it-works) · [What you need](#what-you-need) · [Safety rules](#safety-rules) · [What the script does](#what-the-script-does) · [Troubleshooting](#troubleshooting) · [Working on the code](#working-on-the-code)
 
 ## What works
 
@@ -67,7 +98,7 @@ Status: 2026-12-30, tested on one headset. Steam's menu works in VR, but **games
 | :--- | :--- |
 | Boot from Quest OS into SteamOS | ✅ From the PC, or from the app on the headset. A start sometimes fails and the headset goes back to Quest OS; try again |
 | SteamOS on the headset's storage, without a PC | ✅ |
-| SteamVR and Steam's menu | ✅ About 53 frames/s in Steam's menu at 72 Hz |
+| SteamVR and Steam's menu | ✅ 72 frames/s at 72 Hz in SteamVR's menus (6 to 7 ms of GPU time out of 13.9). Games were not measured yet |
 | Games | ❌ The first one tried (Celeste) closes after about 30 seconds. Cause unknown |
 | Refresh rate | ✅ 72 and 90 Hz. 🔄 120 Hz is built with Quest OS' own screen settings, but not tried yet |
 | GPU, all 8 CPU cores, fan | ✅ |
@@ -142,6 +173,8 @@ Logs are in `~/quest2/logs`, and the headset's kernel log is `~/quest2/headset-k
 | Problem | What to do |
 | :--- | :--- |
 | `a root shell (su) is needed on Quest OS` | Root is usually lost when the headset restarts |
+| `this headset has the display panel ...` | There is no driver for your panel yet, and starting anyway could harm it |
+| The left and right eye are swapped | `echo 1 > /var/lib/q2/eyeswap` in `./quest2.sh shell` (0 to undo), then restart SteamVR. It is set by itself for the `jdi_nvt` panel |
 | `this headset runs kernel ...` | Your firmware is a different version. The boot module would have to be ported to it |
 | `that step failed; full log: ...` | The end of the log is shown above the message. Fix the cause and run the script again; it continues from there |
 | `display not awake` or `display not ON` | Cover the sensor between the lenses and retry |
@@ -170,6 +203,7 @@ The kernel source is in `src/linux` and its build folder is `build/linux`. The s
 | `loader/` | `quest_kexec.ko`, the module that jumps out of Quest OS |
 | `linux72/dts/`, `drivers/`, `patches/`, `*.config` | Linux 7.2 changes for the Quest 2 |
 | `linux72/stage1/`, `linux72/host/` | Stage 1 `init`, and the servers that run on the PC |
+| `linux72/splash/` | The boot animation |
 | `linux72/rootfs-patches/` | Changes to SteamOS: tracking, cameras, audio, radios, lens alignment |
 | `app/` | The Android app that starts SteamOS from the headset |
 | `linux72/tools/` | Boot scripts, tests and hardware probes |

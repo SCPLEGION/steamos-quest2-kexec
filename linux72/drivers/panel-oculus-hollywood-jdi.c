@@ -36,6 +36,7 @@ struct hollywood_panel {
 	struct backlight_device *bl;
 	bool boot_on;
 	bool prepared;
+	bool nvt;		/* the panel with the Novatek controller */
 	struct drm_connector *connector;
 	u32 vtotal, vfp, vbp;	/* frame timing now in use, in lines; the backlight flashes once per frame, at a line of it */
 };
@@ -132,6 +133,272 @@ static const struct hollywood_cmd hollywood_off[] = {
 	D(120, 0x10),
 };
 
+/*
+ * The other JDI panel, with a Novatek controller ("jdi nvt" in Quest OS' device tree): its own registers, one DSC slice
+ * of 960x16 per link instead of two of 480x16, slightly other porches.  The bootloader names the panel on the kernel
+ * command line (msm_drm.dsi_display0=qcom,mdss_dsi_jdi_nvt_4k_...).  Never send one panel the other one's commands.
+ * The tables are Quest OS' own, one per refresh rate, with the packet types it uses; only the wait after sleep-out
+ * (0x11) is added.
+ */
+struct hollywood_raw {
+	u8 type, wait_ms, len;
+	u8 data[20];
+};
+
+#define R(t, w, ...) { t, w, sizeof((u8[]){ __VA_ARGS__ }), { __VA_ARGS__ } }
+
+static const struct hollywood_raw hollywood_nvt_on_72[] = {
+	R(0x29, 0, 0xff, 0x23),
+	R(0x29, 0, 0x00, 0x00),
+	R(0x29, 0, 0xb4, 0x30),
+	R(0x29, 0, 0xb6, 0x01),
+	R(0x29, 0, 0xb8, 0x05),
+	R(0x29, 0, 0xb9, 0x65),
+	R(0x29, 0, 0xba, 0x01),
+	R(0x29, 0, 0xbb, 0x33),
+	R(0x29, 0, 0xbc, 0x00),
+	R(0x29, 0, 0xbd, 0xff),
+	R(0x29, 0, 0xbe, 0x00),
+	R(0x29, 0, 0xbf, 0x00),
+	R(0x29, 0, 0xc0, 0x05),
+	R(0x29, 0, 0xc1, 0x94),
+	R(0x29, 0, 0xc2, 0x01),
+	R(0x29, 0, 0xc3, 0x33),
+	R(0x29, 0, 0xc4, 0x00),
+	R(0x29, 0, 0xc5, 0xff),
+	R(0x29, 0, 0xc6, 0x00),
+	R(0x29, 0, 0xc7, 0x00),
+	R(0x29, 0, 0xd0, 0x01),
+	R(0x29, 0, 0xd1, 0x03),
+	R(0x29, 0, 0xfb, 0x01),
+	R(0x29, 0, 0xff, 0x25),
+	R(0x29, 0, 0xcc, 0x00),
+	R(0x29, 0, 0xcd, 0x10),
+	R(0x29, 0, 0xce, 0x00),
+	R(0x29, 0, 0xcf, 0x10),
+	R(0x29, 0, 0xd0, 0x00),
+	R(0x29, 0, 0xd1, 0x10),
+	R(0x29, 0, 0xd2, 0x00),
+	R(0x29, 0, 0xd3, 0x10),
+	R(0x29, 0, 0x77, 0x00),
+	R(0x29, 0, 0x78, 0x10),
+	R(0x29, 0, 0x79, 0x00),
+	R(0x29, 0, 0x7a, 0x10),
+	R(0x29, 0, 0x7b, 0x00),
+	R(0x29, 0, 0x7c, 0x10),
+	R(0x29, 0, 0x7d, 0x00),
+	R(0x29, 0, 0x7e, 0x10),
+	R(0x29, 0, 0xd4, 0x09),
+	R(0x29, 0, 0xd5, 0xb0),
+	R(0x29, 0, 0xd6, 0x09),
+	R(0x29, 0, 0xd7, 0xb0),
+	R(0x29, 0, 0xd8, 0x09),
+	R(0x29, 0, 0xd9, 0xb0),
+	R(0x29, 0, 0xda, 0x09),
+	R(0x29, 0, 0xdb, 0xb0),
+	R(0x29, 0, 0xbc, 0xff),
+	R(0x29, 0, 0xbd, 0xff),
+	R(0x29, 0, 0xbe, 0x09),
+	R(0x29, 0, 0xbf, 0xb0),
+	R(0x29, 0, 0xc0, 0xff),
+	R(0x29, 0, 0xc1, 0xff),
+	R(0x29, 0, 0xc2, 0xff),
+	R(0x29, 0, 0xc3, 0xff),
+	R(0x29, 0, 0xfb, 0x01),
+	R(0x15, 32, 0xff, 0x10),
+	R(0x15, 32, 0x03, 0x01),
+	R(0x15, 32, 0xbb, 0x03),
+	R(0x15, 32, 0xc0, 0x03),
+	R(0x39, 0, 0x2a, 0x00, 0x00, 0x07, 0x7f),
+	R(0x39, 0, 0x2b, 0x00, 0x00, 0x0e, 0x4f),
+	R(0x39, 0, 0xc1, 0x89, 0x28, 0x00, 0x10, 0xc2, 0x00, 0x02, 0xe0, 0x01, 0xf0, 0x00, 0x0d, 0x06, 0x67, 0x03, 0x94),
+	R(0x39, 0, 0xc2, 0x10, 0xf0),
+	R(0x15, 32, 0x35, 0x00),
+	R(0x15, 32, 0x36, 0x00),
+	R(0x15, 32, 0x3a, 0x77),
+	R(0x39, 0, 0x44, 0x00, 0x00),
+	R(0x39, 0, 0x51, 0xff),
+	R(0x15, 32, 0x53, 0x24),
+	R(0x15, 32, 0xfb, 0x01),
+	R(0x05, 0, 0x29),
+	R(0x05, 120, 0x11),
+};
+
+static const struct hollywood_raw hollywood_nvt_on_90[] = {
+	R(0x29, 0, 0xff, 0x23),
+	R(0x29, 0, 0x00, 0x00),
+	R(0x29, 0, 0xb4, 0x30),
+	R(0x29, 0, 0xb6, 0x01),
+	R(0x29, 0, 0xb8, 0x04),
+	R(0x29, 0, 0xb9, 0x56),
+	R(0x29, 0, 0xba, 0x00),
+	R(0x29, 0, 0xbb, 0xf6),
+	R(0x29, 0, 0xbc, 0x00),
+	R(0x29, 0, 0xbd, 0xff),
+	R(0x29, 0, 0xbe, 0x00),
+	R(0x29, 0, 0xbf, 0x00),
+	R(0x29, 0, 0xc0, 0x00),
+	R(0x29, 0, 0xc1, 0xc4),
+	R(0x29, 0, 0xc2, 0x00),
+	R(0x29, 0, 0xc3, 0xf6),
+	R(0x29, 0, 0xc4, 0x00),
+	R(0x29, 0, 0xc5, 0xff),
+	R(0x29, 0, 0xc6, 0x00),
+	R(0x29, 0, 0xc7, 0x00),
+	R(0x29, 0, 0xd0, 0x01),
+	R(0x29, 0, 0xd1, 0x03),
+	R(0x29, 0, 0xfb, 0x01),
+	R(0x29, 0, 0xff, 0x25),
+	R(0x29, 0, 0xcc, 0x00),
+	R(0x29, 0, 0xcd, 0x10),
+	R(0x29, 0, 0xce, 0x00),
+	R(0x29, 0, 0xcf, 0x10),
+	R(0x29, 0, 0xd0, 0x00),
+	R(0x29, 0, 0xd1, 0x10),
+	R(0x29, 0, 0xd2, 0x00),
+	R(0x29, 0, 0xd3, 0x10),
+	R(0x29, 0, 0x77, 0x00),
+	R(0x29, 0, 0x78, 0x10),
+	R(0x29, 0, 0x79, 0x00),
+	R(0x29, 0, 0x7a, 0x10),
+	R(0x29, 0, 0x7b, 0x00),
+	R(0x29, 0, 0x7c, 0x10),
+	R(0x29, 0, 0x7d, 0x00),
+	R(0x29, 0, 0x7e, 0x10),
+	R(0x29, 0, 0xd4, 0x04),
+	R(0x29, 0, 0xd5, 0xe0),
+	R(0x29, 0, 0xd6, 0x04),
+	R(0x29, 0, 0xd7, 0xe0),
+	R(0x29, 0, 0xd8, 0x04),
+	R(0x29, 0, 0xd9, 0xe0),
+	R(0x29, 0, 0xda, 0x04),
+	R(0x29, 0, 0xdb, 0xe0),
+	R(0x29, 0, 0xbc, 0xff),
+	R(0x29, 0, 0xbd, 0xff),
+	R(0x29, 0, 0xbe, 0x04),
+	R(0x29, 0, 0xbf, 0xe0),
+	R(0x29, 0, 0xc0, 0xff),
+	R(0x29, 0, 0xc1, 0xff),
+	R(0x29, 0, 0xc2, 0xff),
+	R(0x29, 0, 0xc3, 0xff),
+	R(0x29, 0, 0xfb, 0x01),
+	R(0x15, 32, 0xff, 0x10),
+	R(0x15, 32, 0x03, 0x01),
+	R(0x15, 32, 0xbb, 0x03),
+	R(0x15, 32, 0xc0, 0x03),
+	R(0x39, 0, 0x2a, 0x00, 0x00, 0x07, 0x7f),
+	R(0x39, 0, 0x2b, 0x00, 0x00, 0x0e, 0x4f),
+	R(0x39, 0, 0xc1, 0x89, 0x28, 0x00, 0x10, 0xc2, 0x00, 0x02, 0xe0, 0x01, 0xf0, 0x00, 0x0d, 0x06, 0x67, 0x03, 0x94),
+	R(0x39, 0, 0xc2, 0x10, 0xf0),
+	R(0x15, 32, 0x35, 0x00),
+	R(0x15, 32, 0x36, 0x00),
+	R(0x15, 32, 0x3a, 0x77),
+	R(0x39, 0, 0x44, 0x00, 0x00),
+	R(0x39, 0, 0x51, 0xff),
+	R(0x15, 32, 0x53, 0x24),
+	R(0x15, 32, 0xfb, 0x01),
+	R(0x05, 0, 0x29),
+	R(0x05, 120, 0x11),
+};
+
+static const struct hollywood_raw hollywood_nvt_on_120[] = {
+	R(0x29, 0, 0xff, 0x23),
+	R(0x29, 0, 0x00, 0x00),
+	R(0x29, 0, 0xb4, 0x30),
+	R(0x29, 0, 0xb6, 0x01),
+	R(0x29, 0, 0xb8, 0x03),
+	R(0x29, 0, 0xb9, 0x3f),
+	R(0x29, 0, 0xba, 0x00),
+	R(0x29, 0, 0xbb, 0xb7),
+	R(0x29, 0, 0xbc, 0x00),
+	R(0x29, 0, 0xbd, 0xff),
+	R(0x29, 0, 0xbe, 0x00),
+	R(0x29, 0, 0xbf, 0x00),
+	R(0x29, 0, 0xc0, 0x01),
+	R(0x29, 0, 0xc1, 0x6c),
+	R(0x29, 0, 0xc2, 0x00),
+	R(0x29, 0, 0xc3, 0xb7),
+	R(0x29, 0, 0xc4, 0x00),
+	R(0x29, 0, 0xc5, 0xff),
+	R(0x29, 0, 0xc6, 0x00),
+	R(0x29, 0, 0xc7, 0x00),
+	R(0x29, 0, 0xd0, 0x01),
+	R(0x29, 0, 0xd1, 0x03),
+	R(0x29, 0, 0xfb, 0x01),
+	R(0x29, 0, 0xff, 0x25),
+	R(0x29, 0, 0xcc, 0x00),
+	R(0x29, 0, 0xcd, 0x10),
+	R(0x29, 0, 0xce, 0x00),
+	R(0x29, 0, 0xcf, 0x10),
+	R(0x29, 0, 0xd0, 0x00),
+	R(0x29, 0, 0xd1, 0x10),
+	R(0x29, 0, 0xd2, 0x00),
+	R(0x29, 0, 0xd3, 0x10),
+	R(0x29, 0, 0x77, 0x00),
+	R(0x29, 0, 0x78, 0x10),
+	R(0x29, 0, 0x79, 0x00),
+	R(0x29, 0, 0x7a, 0x10),
+	R(0x29, 0, 0x7b, 0x00),
+	R(0x29, 0, 0x7c, 0x10),
+	R(0x29, 0, 0x7d, 0x00),
+	R(0x29, 0, 0x7e, 0x10),
+	R(0x29, 0, 0xd4, 0x00),
+	R(0x29, 0, 0xd5, 0x10),
+	R(0x29, 0, 0xd6, 0x00),
+	R(0x29, 0, 0xd7, 0x10),
+	R(0x29, 0, 0xd8, 0x00),
+	R(0x29, 0, 0xd9, 0x10),
+	R(0x29, 0, 0xda, 0x00),
+	R(0x29, 0, 0xdb, 0x10),
+	R(0x29, 0, 0xbc, 0xff),
+	R(0x29, 0, 0xbd, 0xff),
+	R(0x29, 0, 0xbe, 0x00),
+	R(0x29, 0, 0xbf, 0x10),
+	R(0x29, 0, 0xc0, 0xff),
+	R(0x29, 0, 0xc1, 0xff),
+	R(0x29, 0, 0xc2, 0xff),
+	R(0x29, 0, 0xc3, 0xff),
+	R(0x29, 0, 0xfb, 0x01),
+	R(0x15, 32, 0xff, 0x10),
+	R(0x15, 32, 0x03, 0x01),
+	R(0x15, 32, 0xbb, 0x03),
+	R(0x15, 32, 0xc0, 0x03),
+	R(0x39, 0, 0x2a, 0x00, 0x00, 0x07, 0x7f),
+	R(0x39, 0, 0x2b, 0x00, 0x00, 0x0e, 0x4f),
+	R(0x39, 0, 0xc1, 0x89, 0x28, 0x00, 0x10, 0xc2, 0x00, 0x02, 0xe0, 0x01, 0xf0, 0x00, 0x0d, 0x06, 0x67, 0x03, 0x94),
+	R(0x39, 0, 0xc2, 0x10, 0xf0),
+	R(0x15, 32, 0x35, 0x00),
+	R(0x15, 32, 0x36, 0x00),
+	R(0x15, 32, 0x3a, 0x77),
+	R(0x39, 0, 0x44, 0x00, 0x00),
+	R(0x39, 0, 0x51, 0xff),
+	R(0x15, 32, 0x53, 0x24),
+	R(0x15, 32, 0xfb, 0x01),
+	R(0x05, 0, 0x29),
+	R(0x05, 120, 0x11),
+};
+
+static const struct hollywood_raw hollywood_nvt_off[] = {
+	R(0x15, 0, 0xff, 0x10),
+	R(0x05, 0, 0x28),
+	R(0x05, 0, 0x34),
+	R(0x05, 120, 0x10),
+};
+
+#define HOLLYWOOD_NVT_MODE(vfp, pref) {							\
+	.clock = (1920 + 110 + 24 + 88) * (3664 + 1248 + 1 + 15) * 90 / 1000,		\
+	.hdisplay = 1920, .hsync_start = 1920 + 110, .hsync_end = 1920 + 110 + 24,	\
+	.htotal = 1920 + 110 + 24 + 88,							\
+	.vdisplay = 3664, .vsync_start = 3664 + (vfp), .vsync_end = 3664 + (vfp) + 1,	\
+	.vtotal = 3664 + (vfp) + 1 + 15, .width_mm = 76, .height_mm = 145,		\
+	.type = DRM_MODE_TYPE_DRIVER | (pref),						\
+}
+static const struct drm_display_mode hollywood_nvt_mode = HOLLYWOOD_NVT_MODE(1248, DRM_MODE_TYPE_PREFERRED);	/* 90 Hz */
+static const struct drm_display_mode hollywood_nvt_more_modes[] = {
+	HOLLYWOOD_NVT_MODE(2480, 0),	/* 72 Hz */
+	HOLLYWOOD_NVT_MODE(16, 0),	/* 120 Hz */
+};
+
 static int hollywood_send(struct hollywood_panel *ctx, const struct hollywood_cmd *cmds, int n, bool lpm)
 {
 	int i, l;
@@ -158,6 +425,42 @@ static int hollywood_send(struct hollywood_panel *ctx, const struct hollywood_cm
 			msleep(cmds[i].wait_ms);
 	}
 	return 0;
+}
+
+static int hollywood_send_raw(struct hollywood_panel *ctx, const struct hollywood_raw *cmds, int n, bool lpm)
+{
+	int i, l;
+
+	for (i = 0; i < n; i++) {
+		for (l = 0; l < 2; l++) {
+			struct mipi_dsi_device *dsi = ctx->dsi[l];
+			struct mipi_dsi_msg msg = {
+				.channel = dsi->channel,
+				.type = cmds[i].type,
+				.flags = lpm ? MIPI_DSI_MSG_USE_LPM : 0,
+				.tx_buf = cmds[i].data,
+				.tx_len = cmds[i].len,
+			};
+			ssize_t ret = dsi->host->ops->transfer(dsi->host, &msg);
+
+			if (ret < 0) {
+				dev_err(&ctx->dsi[0]->dev, "nvt command %02x on link %d: %zd\n", cmds[i].data[0], l, ret);
+				return ret;
+			}
+		}
+		if (cmds[i].wait_ms)
+			msleep(cmds[i].wait_ms);
+	}
+	return 0;
+}
+
+static int hollywood_nvt_send_on(struct hollywood_panel *ctx)
+{
+	if (ctx->vtotal < 4000)
+		return hollywood_send_raw(ctx, hollywood_nvt_on_120, ARRAY_SIZE(hollywood_nvt_on_120), true);
+	if (ctx->vtotal > 5500)
+		return hollywood_send_raw(ctx, hollywood_nvt_on_72, ARRAY_SIZE(hollywood_nvt_on_72), true);
+	return hollywood_send_raw(ctx, hollywood_nvt_on_90, ARRAY_SIZE(hollywood_nvt_on_90), true);
 }
 
 static int hollywood_send_on(struct hollywood_panel *ctx)
@@ -237,6 +540,41 @@ err_vddio:
 	return ret;
 }
 
+/* as dsi_panel_jdi_nvt_update_backlight() in Quest OS; its default duty is 10.0 % and its largest scanline offset 2036 */
+static int hollywood_nvt_set_backlight(struct hollywood_panel *ctx, u32 lvl)
+{
+	u32 vt = ctx->vtotal, dur = (lvl * vt * 100U) / 1000000U;
+	u32 target = vt - ctx->vfp + 2036U, right = vt + 1U + ctx->vbp - dur, left = right + 3664U / 2U;
+
+	right = min(target, right);
+	if (right > vt)
+		right -= vt;
+	left = min(target, left);
+	if (left > vt)
+		left -= vt;
+	if (right == vt - dur)
+		right--;
+	if (left == vt - dur)
+		left--;
+	/* the controller multiplies the start by 4 and the length by 2 */
+	right /= 4;
+	left /= 4;
+	dur /= 2;
+	{
+		const struct hollywood_raw cmds[] = {
+			R(0x15, 0, 0xff, 0x23),
+			R(0x15, 0, 0xb8, right >> 8), R(0x15, 0, 0xb9, right & 0xff),
+			R(0x15, 0, 0xba, dur >> 8), R(0x15, 0, 0xbb, dur & 0xff),
+			R(0x15, 0, 0xc0, left >> 8), R(0x15, 0, 0xc1, left & 0xff),
+			R(0x15, 0, 0xc2, dur >> 8), R(0x15, 0, 0xc3, dur & 0xff),
+			R(0x15, 0, 0xff, 0x25),
+			R(0x15, 0, 0xbe, ctx->vfp >> 8), R(0x15, 0, 0xbf, ctx->vfp & 0xff),
+		};
+
+		return hollywood_send_raw(ctx, cmds, ARRAY_SIZE(cmds), false);
+	}
+}
+
 static int hollywood_bl_update_status(struct backlight_device *bd)
 {
 	struct hollywood_panel *ctx = bl_get_data(bd);
@@ -248,6 +586,8 @@ static int hollywood_bl_update_status(struct backlight_device *bd)
 		return 0;
 
 	lvl = clamp_t(int, backlight_get_brightness(bd), 0, 1200);
+	if (ctx->nvt)
+		return hollywood_nvt_set_backlight(ctx, lvl);
 	/* like Quest OS: after the picture (3664 lines) has been written plus 1200 lines for the liquid crystal, or as late as the frame allows */
 	dur = (lvl * vt * 100U) / 1000000U;
 	target = 1U + vbp + 3664U + 1200U;
@@ -287,7 +627,7 @@ static int hollywood_prepare(struct drm_panel *panel)
 {
 	struct hollywood_panel *ctx = to_hollywood(panel);
 	struct drm_connector_state *st = ctx->connector ? ctx->connector->state : NULL;
-	const struct drm_display_mode *m = &hollywood_mode;
+	const struct drm_display_mode *m = ctx->nvt ? &hollywood_nvt_mode : &hollywood_mode;
 	int ret;
 
 	/* runs inside the commit that switches the mode, so its state is stable here */
@@ -313,7 +653,7 @@ static int hollywood_prepare(struct drm_panel *panel)
 	usleep_range(5000, 6000);
 	gpiod_set_value_cansleep(ctx->reset, 0);
 	msleep(25);
-	ret = hollywood_send_on(ctx);
+	ret = ctx->nvt ? hollywood_nvt_send_on(ctx) : hollywood_send_on(ctx);
 	if (ret) {
 		gpiod_set_value_cansleep(ctx->reset, 1);
 		gpiod_set_value_cansleep(ctx->enable, 0);
@@ -321,7 +661,7 @@ static int hollywood_prepare(struct drm_panel *panel)
 		return ret;
 	}
 	ctx->prepared = true;
-	dev_info(panel->dev, "panel powered on and initialized\n");
+	dev_info(panel->dev, "panel powered on and initialized (%s)\n", ctx->nvt ? "jdi nvt" : "jdi");
 	return 0;
 }
 
@@ -330,7 +670,10 @@ static int hollywood_unprepare(struct drm_panel *panel)
 	struct hollywood_panel *ctx = to_hollywood(panel);
 
 	ctx->prepared = false;
-	hollywood_send(ctx, hollywood_off, ARRAY_SIZE(hollywood_off), false);
+	if (ctx->nvt)
+		hollywood_send_raw(ctx, hollywood_nvt_off, ARRAY_SIZE(hollywood_nvt_off), false);
+	else
+		hollywood_send(ctx, hollywood_off, ARRAY_SIZE(hollywood_off), false);
 	gpiod_set_value_cansleep(ctx->reset, 1);
 	msleep(30);
 	gpiod_set_value_cansleep(ctx->enable, 0);
@@ -341,11 +684,14 @@ static int hollywood_unprepare(struct drm_panel *panel)
 static int hollywood_get_modes(struct drm_panel *panel, struct drm_connector *connector)
 {
 	struct hollywood_panel *ctx = to_hollywood(panel);
-	int i, n = drm_connector_helper_get_modes_fixed(connector, &hollywood_mode);
+	const struct drm_display_mode *more = ctx->nvt ? hollywood_nvt_more_modes : hollywood_more_modes;
+	int i, n = drm_connector_helper_get_modes_fixed(connector, ctx->nvt ? &hollywood_nvt_mode : &hollywood_mode);
+
+	BUILD_BUG_ON(ARRAY_SIZE(hollywood_nvt_more_modes) != ARRAY_SIZE(hollywood_more_modes));
 
 	ctx->connector = connector;
 	for (i = 0; i < ARRAY_SIZE(hollywood_more_modes); i++) {
-		struct drm_display_mode *mode = drm_mode_duplicate(connector->dev, &hollywood_more_modes[i]);
+		struct drm_display_mode *mode = drm_mode_duplicate(connector->dev, &more[i]);
 
 		if (!mode)
 			continue;
@@ -394,6 +740,7 @@ static int hollywood_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
 
+	ctx->nvt = of_device_is_compatible(dev->of_node, "oculus,hollywood-jdi-nvt");
 	ctx->vddio = hollywood_get_opt_reg(dev, "vddio");
 	if (IS_ERR(ctx->vddio))
 		return PTR_ERR(ctx->vddio);
@@ -432,8 +779,8 @@ static int hollywood_probe(struct mipi_dsi_device *dsi)
 		.dsc_version_major = 1,
 		.dsc_version_minor = 1,
 		.slice_height = 16,
-		.slice_width = 480,
-		.slice_count = 2,
+		.slice_width = ctx->nvt ? 960 : 480,
+		.slice_count = ctx->nvt ? 1 : 2,
 		.bits_per_component = 8,
 		.bits_per_pixel = 8 << 4,
 		.block_pred_enable = true,
@@ -453,7 +800,8 @@ static int hollywood_probe(struct mipi_dsi_device *dsi)
 
 		link->lanes = 4;
 		link->format = MIPI_DSI_FMT_RGB888;
-		link->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS;
+		/* Quest OS keeps the clock lane in high speed for the Novatek panel */
+		link->mode_flags = MIPI_DSI_MODE_VIDEO | (ctx->nvt ? 0 : MIPI_DSI_CLOCK_NON_CONTINUOUS);
 		link->dsc = &ctx->dsc;
 		ret = devm_mipi_dsi_attach(dev, link);
 		if (ret) {
@@ -473,6 +821,7 @@ static void hollywood_remove(struct mipi_dsi_device *dsi)
 
 static const struct of_device_id hollywood_of_match[] = {
 	{ .compatible = "oculus,hollywood-jdi" },
+	{ .compatible = "oculus,hollywood-jdi-nvt" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, hollywood_of_match);

@@ -1,0 +1,539 @@
+#!/usr/bin/python3
+"""q2vrtweaks - "Tweaks" tab in the SteamVR dashboard: picture and speed settings, changed while VR runs where SteamVR allows it.
+
+  q2vrtweaks             the panel (runs as the SteamVR user, started by q2vrtest); also lowers the resolution by itself when frames get late.
+                         While the tab is open, the hand that is not pointing carries a resource monitor
+  q2vrtweaks --root      small root service: stores the values in /var/lib/q2 and restarts SteamVR when asked
+  q2vrtweaks --png FILE  draw the panel (and the monitor, FILE-monitor.png) to a file, without SteamVR
+"""
+import ctypes as C, fcntl, glob, math, os, pwd, socket, subprocess, sys, time
+
+STORE, SOCK = '/var/lib/q2', '/run/q2tweaks.sock'
+MW, MH = 640, 660    # the resource monitor
+W, ROW, TOP, FOOT = 1200, 74, 170, 110
+
+# file or SteamVR key, kind, choices (value, step limits), default, when it takes effect, texts en / pl
+# kind: num = lo, hi, step   pick = list   bool; where: file = /var/lib/q2, vr = SteamVR's own settings (it saves them itself)
+ITEMS = [
+    dict(key='autores', kind='bool', d=1, en='Automatic resolution', pl='Automatyczna rozdzielczość',
+         hen='lowers it while frames are late, raises it again', hpl='obniża, gdy brakuje klatek, potem podnosi'),
+    dict(key='vrscale', kind='num', lo=.5, hi=1.5, step=.05, d=1.0, fmt='%d%%', mul=100, en='Resolution', pl='Rozdzielczość',
+         hen='upper limit when automatic is on', hpl='górna granica, gdy działa automat', vr=('steamvr', 'supersampleScale', 'f')),
+    dict(key='overlayq', kind='num', lo=0, hi=3, step=1, d=1, fmt='%d', en='Menu quality', pl='Jakość menu',
+         hen='3 is sharpest and costs the most', hpl='3 = najostrzej, ale najdrożej', vr=('steamvr', 'overlayRenderQuality_2', 'i')),
+    dict(key='showFloor', kind='bool', d=1, en='Floor', pl='Podłoga', hen='off = faster when looking down', hpl='wyłączona = szybciej, gdy patrzysz w dół',
+         vr=('steamvr', 'showFloor', 'b'), own=1),
+    dict(key='showGridCircles', kind='bool', d=1, en='Circles on the floor', pl='Kręgi na podłodze', vr=('steamvr', 'showGridCircles', 'b'), own=1),
+    dict(key='ipdmm', kind='num', lo=54, hi=74, step=1, d=0, fmt='%d mm', en='Eye distance', pl='Rozstaw oczu',
+         hen='of the picture; auto = lens slider', hpl='w obrazie; auto = suwak soczewek', zero='auto'),
+    dict(key='eyeshift', kind='num', lo=-200, hi=200, step=4, d=40, fmt='%d px', en='Picture shift', pl='Przesunięcie obrazu',
+         hen='when you see double', hpl='gdy widzisz podwójnie'),
+    dict(key='predict', kind='num', lo=0, hi=100, step=5, d=75, fmt='%d%%', en='Head motion prediction', pl='Przewidywanie ruchu głowy',
+         hen='higher = less delay, more shake', hpl='więcej = mniejsze opóźnienie, więcej drgań'),
+    dict(key='tw', kind='pick', opts=[(1, 'on', 'wł.'), (2, 'off', 'wył.')], d=1, en='Head motion correction', pl='Korekta ruchu głowy', restart=1),
+    dict(key='panelscale', kind='pick', opts=[(65, '65%'), (75, '75%'), (85, '85%'), (100, '100%')], d=65, en='Output size', pl='Wielkość obrazu wyjściowego', restart=1),
+    dict(key='vrhz', kind='pick', opts=[(72, '72 Hz'), (90, '90 Hz')], d=72, en='Refresh rate', pl='Odświeżanie', restart=1),
+    dict(key='eyeswap', kind='pick', opts=[(0, 'no', 'nie'), (1, 'yes', 'tak')], d=0, en='Swap the eyes', pl='Zamiana oczu', restart=1),
+]
+BY = {i['key']: i for i in ITEMS}
+T = {'title': ('Tweaks', 'Tweaks'), 'restart': ('Restart SteamVR', 'Uruchom SteamVR ponownie'), 'defaults': ('Defaults', 'Domyślne'),
+     'after': ('after a restart', 'po restarcie'), 'now': ('now %d%%', 'teraz %d%%'), 'sure': ('Tap again to restart', 'Stuknij jeszcze raz'),
+     'wait': ('Restarting...', 'Restartuję...'), 'nosave': ('not saved: q2-vrtweaks service is not running', 'nie zapisano: usługa q2-vrtweaks nie działa')}
+H = TOP + ROW * len(ITEMS) + FOOT
+
+
+def log(m): print(time.strftime('%H:%M:%S'), m, flush=True)
+
+def read(key):
+    try: return open(os.path.join(STORE, key)).read().strip()
+    except OSError: return ''
+
+def lang():
+    v = read('lang') or os.environ.get('LANG', '')
+    return 1 if v.startswith('pl') else 0
+
+def check(item, v):
+    """the value as it may be stored, or None"""
+    try: v = float(v)
+    except (TypeError, ValueError): return None
+    if not math.isfinite(v): return None
+    if item['kind'] == 'bool': return int(v) if v in (0, 1) else None
+    if item['kind'] == 'pick': return int(v) if v in [o[0] for o in item['opts']] else None
+    if 'zero' in item and v == 0: return 0
+    if not item['lo'] - 1e-6 <= v <= item['hi'] + 1e-6: return None
+    return round(v, 2) if item['step'] < 1 else int(round(v))
+
+def load(item):
+    v = check(item, read(item['key']))
+    return item['d'] if v is None else v
+
+
+# ---------------------------------------------------------------- root service
+def store(key, value):
+    item = BY.get(key)
+    v = check(item, value) if item and not item.get('own') else None
+    if v is None: return 'refused'
+    path = os.path.join(STORE, key)
+    if 'zero' in item and v == 0:
+        if os.path.exists(path): os.unlink(path)
+        return 'ok'
+    with open(path + '.new', 'w') as f: f.write('%s\n' % v)
+    os.chmod(path + '.new', 0o644); os.replace(path + '.new', path)
+    return 'ok'
+
+def restart_vr():
+    log('restarting SteamVR')
+    subprocess.run(['/usr/bin/q2vr', 'stop'])
+    for _ in range(60):
+        time.sleep(.5)
+        if subprocess.run(['pgrep', '-x', 'vrcompositor'], stdout=subprocess.DEVNULL).returncode: break
+    subprocess.run(['systemctl', 'restart', 'q2-vr']); time.sleep(2)
+    subprocess.run(['/usr/bin/q2vr', 'start'])
+
+def root():
+    try: os.unlink(SOCK)
+    except FileNotFoundError: pass
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    os.umask(0o177); s.bind(SOCK); os.umask(0o022)
+    os.chown(SOCK, pwd.getpwnam('steamos').pw_uid, 0); s.listen(4)
+    while True:
+        c, _ = s.accept()
+        try:
+            c.settimeout(2); a = c.recv(200).decode('ascii', 'replace').split()
+            if len(a) == 3 and a[0] == 'set': r = store(a[1], a[2])
+            elif a == ['restart']: r = 'ok'
+            else: r = 'refused'
+            c.sendall(r.encode()); c.close()
+            log('%s: %s' % (' '.join(a), r))
+            if a == ['restart']: restart_vr()
+        except OSError as e: log('request failed: %s' % e)
+
+def ask(*a):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(3); c.connect(SOCK); c.sendall(' '.join(map(str, a)).encode()); return c.recv(20) == b'ok'
+    except OSError as e: log('%s: %s' % (a, e)); return False
+
+
+# ---------------------------------------------------------------- drawing
+class Panel:
+    def __init__(self, values):
+        self.v, self.l, self.hover, self.stats = values, lang(), None, None
+        self.started = dict(values); self.sure = 0; self.note = ''; self.now = values['vrscale']
+
+    def text(self, item): return item[('en', 'pl')[self.l]]
+    def t(self, k): return T[k][self.l]
+    def pending(self): return any(self.v[i['key']] != self.started[i['key']] for i in ITEMS if i.get('restart'))
+
+    def show(self, item):
+        v = self.v[item['key']]
+        if item['kind'] == 'pick':
+            for o in item['opts']:
+                if o[0] == v: return o[min(self.l + 1, len(o) - 1)]
+            return str(v)
+        if 'zero' in item and not v: return item['zero']
+        return item['fmt'] % round(v * item.get('mul', 1))
+
+    def buttons(self):
+        """(name, x, y, w, h) of everything that can be tapped"""
+        for n, i in enumerate(ITEMS):
+            y = TOP + n * ROW
+            if i['kind'] == 'bool': yield (i['key'], 1), W - 200, y + 8, 150, ROW - 16
+            else:
+                yield (i['key'], -1), W - 400, y + 6, 84, ROW - 12
+                yield (i['key'], 1), W - 134, y + 6, 84, ROW - 12
+        yield 'defaults', 50, H - FOOT + 22, 250, 66
+        yield 'restart', W - 500, H - FOOT + 22, 450, 66
+
+    def hit(self, x, y):
+        for name, bx, by, bw, bh in self.buttons():
+            if bx <= x < bx + bw and by <= y < by + bh: return name
+
+    def draw(self):
+        import cairo
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H); c = cairo.Context(s)
+        def rgb(h, a=1): c.set_source_rgba((h >> 16) / 255, (h >> 8 & 255) / 255, (h & 255) / 255, a)
+        def box(x, y, w, h, r):
+            c.new_sub_path()
+            for cx, cy, a in ((x + w - r, y + r, -90), (x + w - r, y + h - r, 0), (x + r, y + h - r, 90), (x + r, y + r, 180)):
+                c.arc(cx, cy, r, math.radians(a), math.radians(a + 90))
+            c.close_path()
+        def write(txt, x, y, size, col, align=0, bold=False):
+            c.select_font_face('Noto Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+            c.set_font_size(size); rgb(col); c.move_to(x - c.text_extents(txt).x_advance * align, y); c.show_text(txt)
+        rgb(0x12161c); c.paint()
+        write(self.t('title'), 50, 84, 48, 0xffffff, bold=True)
+        if self.stats:
+            fps, gpu, budget = self.stats; load = gpu / budget
+            col = 0x6fd08c if load < .75 else 0xf0b450 if load < .95 else 0xf06a5a
+            write('%.0f fps' % fps, W - 50, 74, 44, 0xffffff, 1, True)
+            write('GPU %.1f / %.1f ms' % (gpu, budget), W - 50, 114, 26, 0xa9b4c2, 1)
+            box(50, 132, W - 100, 10, 5); rgb(0x262d37); c.fill()
+            box(50, 132, max(10, (W - 100) * min(load, 1)), 10, 5); rgb(col); c.fill()
+        if self.note: write(self.note, 50, 118, 24, 0xf0b450)
+        for n, i in enumerate(ITEMS):
+            y = TOP + n * ROW
+            hint = i.get(('hen', 'hpl')[self.l], '')
+            if i.get('restart'): hint = self.t('after')
+            if i['key'] == 'vrscale' and self.v['autores']: hint = '%s, %s' % (hint, self.t('now') % round(self.now * 100))
+            write(self.text(i), 50, y + (36 if hint else 47), 30, 0xe8edf3)
+            if hint: write(hint, 50, y + 62, 21, 0x8593a3)
+            if n: rgb(0x232a34); c.rectangle(50, y, W - 100, 1); c.fill()
+        for name, x, y, w, h in self.buttons():
+            hot = self.hover == name
+            if name in ('defaults', 'restart'):
+                strong = name == 'restart' and self.pending()
+                box(x, y, w, h, 14); rgb((0xf08a4b if hot else 0xd77655) if strong else (0x3a4452 if hot else 0x262d37)); c.fill()
+                write(self.t('sure') if name == 'restart' and self.sure else self.t(name), x + w / 2, y + 43, 28, 0xffffff, .5, strong)
+                continue
+            i = BY[name[0]]
+            if i['kind'] == 'bool':
+                on = self.v[i['key']]
+                box(x + 40, y + 5, 110, h - 10, (h - 10) / 2); rgb((0x5cc47d if hot else 0x4aa968) if on else (0x4a5565 if hot else 0x353e4b)); c.fill()
+                c.arc(x + 40 + (110 - 24 if on else 24), y + h / 2, 18, 0, 7); rgb(0xffffff); c.fill()
+            else:
+                box(x, y, w, h, 14); rgb(0x3f4a5a if hot else 0x2a323d); c.fill()
+                rgb(0xffffff); c.rectangle(x + w / 2 - 14, y + h / 2 - 2, 28, 4)
+                if name[1] > 0: c.rectangle(x + w / 2 - 2, y + h / 2 - 14, 4, 28)
+                c.fill()
+                if name[1] > 0:
+                    changed = i.get('restart') and self.v[i['key']] != self.started[i['key']]
+                    write(self.show(i), W - 225, y + 42, 30, 0xf0a070 if changed else 0xffffff, .5, True)
+        s.flush(); return s
+
+    def step(self, item, d):
+        v = self.v[item['key']]
+        if item['kind'] == 'bool': return 1 - v
+        if item['kind'] == 'pick':
+            o = [x[0] for x in item['opts']]; return o[max(0, min(len(o) - 1, (o.index(v) if v in o else 0) + d))]
+        if 'zero' in item:
+            if not v: return 63 if d > 0 else 0
+            if v + d * item['step'] < item['lo']: return 0
+        return check(item, max(item['lo'], min(item['hi'], v + d * item['step'])))
+
+
+def one(path, scale=1):
+    try: return float(open(path).read()) / scale
+    except (OSError, ValueError): return None
+
+class Monitor:
+    """what the headset is busy with: processor, graphics, memory, temperature, battery, busiest programs"""
+    def __init__(self):
+        self.cpu, self.proc, self.t = {}, {}, 0
+        self.zones = []
+        for z in glob.glob('/sys/class/thermal/thermal_zone*'):
+            try: name = open(z + '/type').read()
+            except OSError: continue
+            if name.startswith(('cpu', 'gpu')): self.zones.append((name[:3], z + '/temp'))
+        self.batt = next(iter(glob.glob('/sys/class/power_supply/bq*')), '')
+        self.sample()
+
+    def sample(self):
+        now = time.time(); span = max(now - self.t, .01); self.t = now
+        cores = []
+        for line in open('/proc/stat'):
+            if not line.startswith('cpu'): break
+            a = line.split(); n = [int(x) for x in a[1:9]]; idle, total = n[3] + n[4], sum(n)
+            i0, t0 = self.cpu.get(a[0], (idle, total)); self.cpu[a[0]] = idle, total
+            cores.append(1 - (idle - i0) / (total - t0) if total > t0 else 0)
+        mem = {l.split(':')[0]: int(l.split()[1]) / 1048576 for l in open('/proc/meminfo') if l.startswith(('MemTotal', 'MemAvailable'))}
+        busy, new, tick = {}, {}, os.sysconf('SC_CLK_TCK') * (os.cpu_count() or 8)
+        for pid in filter(str.isdigit, os.listdir('/proc')):
+            try: head, tail = open('/proc/%s/stat' % pid).read().rsplit(')', 1)
+            except OSError: continue
+            a = tail.split(); used = int(a[11]) + int(a[12]); name = head.split('(', 1)[1]; new[pid] = used
+            if pid in self.proc: busy[name] = busy.get(name, 0) + max(0, used - self.proc[pid]) / tick / span
+        self.proc = new
+        temps = {}
+        for kind, path in self.zones: temps[kind] = max(temps.get(kind, 0), one(path, 1000) or 0)
+        amp, volt = one(self.batt + '/current_now', 1e6), one(self.batt + '/voltage_now', 1e6)
+        self.d = dict(cpu=cores[0] if cores else 0, cores=cores[1:], used=mem.get('MemTotal', 0) - mem.get('MemAvailable', 0), total=mem.get('MemTotal', 0),
+                      temps=temps, mhz=one('/sys/class/devfreq/3d00000.gpu/cur_freq', 1e6), level=one(self.batt + '/capacity'),
+                      watt=amp * volt if amp is not None and volt is not None else None, top=sorted(busy.items(), key=lambda x: -x[1])[:5])
+
+    def draw(self, stats, l):
+        import cairo
+        d = self.d; s = cairo.ImageSurface(cairo.FORMAT_ARGB32, MW, MH); c = cairo.Context(s)
+        def rgb(h): c.set_source_rgb((h >> 16) / 255, (h >> 8 & 255) / 255, (h & 255) / 255)
+        def write(txt, x, y, size, col, right=False, bold=False):
+            c.select_font_face('Noto Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+            c.set_font_size(size); rgb(col); c.move_to(x - (c.text_extents(txt).x_advance if right else 0), y); c.show_text(txt)
+        def color(v): return 0x6fd08c if v < .75 else 0xf0b450 if v < .92 else 0xf06a5a
+        def bar(y, name, part, txt):
+            write(name, 30, y + 28, 30, 0xffffff, bold=True); write(txt, MW - 30, y + 28, 27, 0xc8d1dc, True)
+            rgb(0x262d37); c.rectangle(30, y + 42, MW - 60, 12); c.fill()
+            rgb(color(part)); c.rectangle(30, y + 42, (MW - 60) * max(0, min(part, 1)), 12); c.fill()
+        deg = lambda k: '%.0f°C' % d['temps'][k] if d['temps'].get(k) else ''
+        rgb(0x12161c); c.paint()
+        bar(18, 'CPU', d['cpu'], '%.0f%%   %s' % (d['cpu'] * 100, deg('cpu')))
+        w = (MW - 60 + 8) / max(1, len(d['cores']))
+        for n, v in enumerate(d['cores']):
+            rgb(0x262d37); c.rectangle(30 + n * w, 84, w - 8, 56); c.fill()
+            rgb(color(v)); h = 56 * max(0, min(v, 1)); c.rectangle(30 + n * w, 140 - h, w - 8, h); c.fill()
+        gpu = stats[1] / stats[2] if stats else 0
+        bar(156, 'GPU', gpu, '%.0f%%   %s   %s' % (gpu * 100, '%.0f MHz' % d['mhz'] if d['mhz'] else '', deg('gpu')))
+        bar(230, 'RAM', d['used'] / d['total'] if d['total'] else 0, '%.1f / %.1f GB' % (d['used'], d['total']))
+        write(('Battery', 'Bateria')[l], 30, 334, 30, 0xffffff, bold=True)
+        write(('%.0f%%' % d['level'] if d['level'] is not None else '?') + ('   %+.1f W' % d['watt'] if d['watt'] is not None else ''), MW - 30, 334, 27, 0xc8d1dc, True)
+        if stats: write('fps', 30, 384, 30, 0xffffff, bold=True); write('%.0f' % stats[0], MW - 30, 384, 27, 0xc8d1dc, True)
+        rgb(0x2a323d); c.rectangle(30, 404, MW - 60, 2); c.fill()
+        for n, (name, v) in enumerate(d['top']):
+            write(name, 30, 446 + n * 44, 26, 0xe8edf3); write('%.0f%%' % (v * 100), MW - 30, 446 + n * 44, 26, 0xa9b4c2, True)
+        s.flush(); return s
+
+
+def icon():
+    import cairo
+    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, 128, 128); c = cairo.Context(s); c.set_line_width(9); c.set_line_cap(cairo.LINE_CAP_ROUND)
+    for y, x in ((34, 82), (64, 44), (94, 72)):
+        c.set_source_rgb(.85, .88, .92); c.move_to(22, y); c.line_to(106, y); c.stroke()
+        c.set_source_rgb(.84, .46, .33); c.arc(x, y, 13, 0, 7); c.fill()
+    s.flush(); return s
+
+
+# ---------------------------------------------------------------- automatic resolution
+class AutoRes:
+    """Keeps the compositor inside its time per frame.  Down fast, up slowly, so the picture does not keep changing."""
+    LOW = .55
+    def __init__(self): self.calm, self.hold = 0, 0
+    def update(self, scale, top, load, dropped, now):
+        """load = GPU time / time per frame, once a second; returns the new scale"""
+        if scale > top: return top
+        if now < self.hold: return scale
+        if load > .82 or (dropped >= 3 and load > .65):
+            self.calm = 0; self.hold = now + 2
+            return max(min(self.LOW, top), round(scale - (.15 if load > .95 else .1), 2))
+        up = min(top, round(scale + .05, 2))
+        self.calm = self.calm + 1 if up > scale and load * (up / scale) ** 2 < .7 and not dropped else 0
+        if self.calm >= 5: self.calm = 0; self.hold = now + 2; return up
+        return scale
+
+
+# ---------------------------------------------------------------- SteamVR
+class Timing(C.Structure):    # Compositor_FrameTiming
+    _fields_ = [(n, C.c_uint32) for n in ('size', 'index', 'presents', 'mispresented', 'dropped', 'reproj')] + [('time', C.c_double)] + \
+               [('f', C.c_float * 16), ('pose', C.c_float * 18), ('posestate', C.c_uint32 * 2), ('tail', C.c_uint32 * 3)]
+COMP_GPU, TOTAL_GPU = 3, 2
+
+# places in the function table of IVROverlay_028
+CREATE, WIDTH, ON_DEVICE, SHOW, HIDE, VISIBLE, POLL, INPUT, MOUSE_SCALE, HAPTIC, TEXTURE, RAW, CREATE_DASH = \
+    1, 22, 35, 43, 44, 45, 48, 50, 52, 56, 60, 62, 67
+
+class VR:
+    def __init__(self):
+        lib = os.environ.get('Q2VR_OPENVR_LIB') or (sorted(glob.glob('/opt/steamvr/bin/linuxarm64/libopenvr_api.so')) or ['libopenvr_api.so'])[0]
+        self.lib = C.CDLL(lib); self.lib.VR_GetGenericInterface.restype = C.c_void_p
+        self.lib.VR_GetGenericInterface.argtypes = [C.c_char_p, C.POINTER(C.c_int)]
+        e = C.c_int(0); self.lib.VR_InitInternal2(C.byref(e), 2, None)    # 2: an overlay program
+        if e.value: raise OSError('SteamVR is not ready (%d)' % e.value)
+        self.o, self.s = self.table(b'IVROverlay_028'), self.table(b'IVRSettings_003')
+        self.sys = self.table(b'IVRSystem_022', True)
+        self.c = next(filter(None, (self.table(b'IVRCompositor_0%d' % n, True) for n in (29, 28, 27))), None)
+
+    def table(self, name, maybe=False):
+        e = C.c_int(0); p = self.lib.VR_GetGenericInterface(b'FnTable:' + name, C.byref(e))
+        if p and not e.value: return C.cast(p, C.POINTER(C.c_void_p))
+        if not maybe: raise OSError('SteamVR has no %s' % name.decode())
+
+    def call(self, table, idx, res, types, *args): return C.CFUNCTYPE(res, *types)(table[idx])(*args)
+    def over(self, idx, types, *args):
+        r = self.call(self.o, idx, C.c_int, types, *args)
+        if r: log('overlay call %d: error %d' % (idx, r))
+        return r
+
+    def setting(self, where, value):
+        sec, key, kind = where; e = C.c_int(0)
+        idx, typ = {'b': (1, C.c_bool), 'i': (2, C.c_int32), 'f': (3, C.c_float)}[kind]
+        self.call(self.s, idx, None, (C.c_char_p, C.c_char_p, typ, C.POINTER(C.c_int)), sec.encode(), key.encode(), typ(value), C.byref(e))
+        if e.value: log('setting %s: error %d' % (key, e.value))
+
+    def get(self, where):
+        sec, key, kind = where; e = C.c_int(0); idx, typ = {'b': (5, C.c_bool), 'i': (6, C.c_int32), 'f': (7, C.c_float)}[kind]
+        v = self.call(self.s, idx, typ, (C.c_char_p, C.c_char_p, C.POINTER(C.c_int)), sec.encode(), key.encode(), C.byref(e))
+        return None if e.value else v
+
+    def timing(self, last):
+        """frames newer than index last"""
+        if not self.c: return []
+        a = (Timing * 128)()
+        for x in a: x.size = C.sizeof(Timing)
+        n = self.call(self.c, 11, C.c_uint32, (C.POINTER(Timing), C.c_uint32), a, 128)
+        return sorted((x for x in a[:n] if x.index > last), key=lambda x: x.index)
+
+    def hand(self, role):
+        """device number of the left (1) or right (2) controller, or None"""
+        n = self.call(self.sys, 17, C.c_uint32, (C.c_int,), role) if self.sys else 0
+        return n if 0 < n < 64 else None
+
+    def hold(self, handle, device):
+        """hang an overlay above a controller, tilted towards the face"""
+        a = math.radians(40); m = (C.c_float * 12)(1, 0, 0, 0, 0, math.cos(a), math.sin(a), .13, 0, -math.sin(a), math.cos(a), -.03)
+        return self.over(ON_DEVICE, (C.c_uint64, C.c_uint32, C.c_void_p), handle, device, C.cast(m, C.c_void_p))
+
+    def upload(self, handle, pixels, w, h):
+        """pixels: cairo's BGRA"""
+        b = bytearray(pixels); b[0::4], b[2::4] = b[2::4], b[0::4]
+        self.over(RAW, (C.c_uint64, C.c_char_p, C.c_uint32, C.c_uint32, C.c_uint32), handle, bytes(b), w, h, 4)
+
+    def image(self, handle, surface): self.upload(handle, surface.get_data(), surface.get_width(), surface.get_height())
+
+
+class Texture(C.Structure):    # VRVulkanTextureData_t
+    _fields_ = [(n, C.c_void_p if n != 'image' else C.c_uint64) for n in ('image', 'dev', 'phys', 'inst', 'queue')] + \
+               [(n, C.c_uint32) for n in ('family', 'w', 'h', 'format', 'samples')]
+
+class Gpu:
+    """pictures that stay in GPU memory (libq2vrtex.so), so an overlay can change without flicker"""
+    def __init__(self, vr):
+        t = self.lib = C.CDLL('/usr/share/q2vr/libq2vrtex.so')
+        t.q2tex_phys.restype = t.q2tex_map.restype = C.c_void_p
+        def names(idx, *phys):    # the Vulkan extensions SteamVR needs
+            types = (C.c_void_p,) * len(phys) + (C.c_char_p, C.c_uint32); b = C.create_string_buffer(4096)
+            vr.call(vr.c, idx, C.c_uint32, types, *phys, b, 4096); l = b.value.split()
+            return (C.c_char_p * max(1, len(l)))(*l), C.c_uint32(len(l))
+        # the display layer (libq2vrdisplay) must stay on: SteamVR hands textures over with shared semaphores, which it provides
+        self.vk = C.CDLL('libvulkan.so.1')
+        self.check(t.q2tex_instance(C.cast(self.vk.vkGetInstanceProcAddr, C.c_void_p), *names(41)))
+        self.check(t.q2tex_device(*names(42, C.c_void_p(t.q2tex_phys()))))
+
+    def check(self, r):
+        if r < 0: raise OSError('Vulkan: error %d' % r)
+        return r
+
+class Canvas:
+    """Picture on an overlay.  Only the rows that changed are sent."""
+    def __init__(self, vr, gpu, handle, w, h):
+        self.vr, self.gpu, self.handle, self.w, self.h, self.want, self.data = vr, gpu, handle, w, h, None, b''
+        if gpu:
+            self.tex = Texture(); self.no = gpu.check(gpu.lib.q2tex_create(w, h, C.byref(self.tex))); self.map = gpu.lib.q2tex_map(self.no)
+            self.texture = (C.c_void_p * 2)(C.addressof(self.tex), 2)    # Texture_t: data, type Vulkan, automatic colour space
+
+    def put(self, surface): surface.flush(); self.want = bytes(surface.get_data())
+
+    def tick(self):
+        new, old, self.want = self.want, self.data, None
+        if new is None or new == old: return
+        self.data = new
+        if not self.gpu: return self.vr.upload(self.handle, new, self.w, self.h)
+        step = self.w * 4 * 8; at = [n for n in range(0, len(new), step) if new[n:n + step] != old[n:n + step]]
+        y0, y1 = at[0] // (self.w * 4), min(self.h, at[-1] // (self.w * 4) + 8)
+        C.memmove(self.map + y0 * self.w * 4, new[y0 * self.w * 4:y1 * self.w * 4], (y1 - y0) * self.w * 4)
+        self.gpu.check(self.gpu.lib.q2tex_send(self.no, y0, y1))
+        if self.vr.over(TEXTURE, (C.c_uint64, C.c_void_p), self.handle, C.cast(self.texture, C.c_void_p)):
+            log('SteamVR does not take the GPU picture: sending it the slow way'); self.gpu = self.vr.live = None; self.vr.upload(self.handle, new, self.w, self.h)
+
+
+def running():
+    """is SteamVR up?  Connecting would start it otherwise"""
+    try: up = open('/tmp/q2vr/state').read().strip() == 'running'
+    except OSError: up = False
+    return up and subprocess.run(['pgrep', '-x', 'vrcompositor'], stdout=subprocess.DEVNULL).returncode == 0
+
+def panel():
+    # one copy only: a second one could not have the overlays' names
+    lock = open('/tmp/q2vrtweaks.%d.lock' % os.getuid(), 'w'); fcntl.flock(lock, fcntl.LOCK_EX)
+    while True:
+        if not running(): time.sleep(1); continue
+        try: vr = VR(); break
+        except OSError as e: log(e); time.sleep(3)
+    main, thumb = C.c_uint64(0), C.c_uint64(0); time.sleep(1)    # SteamVR may still be clearing up after an earlier copy
+    if vr.over(CREATE_DASH, (C.c_char_p, C.c_char_p, C.POINTER(C.c_uint64), C.POINTER(C.c_uint64)), b'quest2.tweaks', b'Tweaks', C.byref(main), C.byref(thumb)):
+        return time.sleep(5)
+    vr.over(WIDTH, (C.c_uint64, C.c_float), main, 2.0)
+    vr.over(INPUT, (C.c_uint64, C.c_int), main, 1)
+    size = (C.c_float * 2)(W, H); vr.over(MOUSE_SCALE, (C.c_uint64, C.c_void_p), main, C.cast(size, C.c_void_p))
+    vr.image(thumb, icon())
+    try: gpu = Gpu(vr)
+    except (OSError, AttributeError) as e: log('no GPU pictures: %s' % e); gpu = None
+    # without them every new picture makes SteamVR swap a texture, and its compositor crashed after a few minutes of one a second:
+    # then the panel changes only when tapped, and there is no live meter and no resource monitor
+    vr.live = gpu
+    canvas = Canvas(vr, gpu, main, W, H)
+    wrist = C.c_uint64(0); mon, on, pointing, held_by, t_mon = Monitor(), False, 2, None, 0
+    vr.over(CREATE, (C.c_char_p, C.c_char_p, C.POINTER(C.c_uint64)), b'quest2.monitor', b'Resource monitor', C.byref(wrist))
+    vr.over(WIDTH, (C.c_uint64, C.c_float), wrist, .2)
+    small = Canvas(vr, gpu, wrist, MW, MH)
+
+    values = {i['key']: load(i) for i in ITEMS}
+    for i in ITEMS:
+        if i.get('own'):
+            v = vr.get(i['vr']); values[i['key']] = i['d'] if v is None else int(v)
+    p = Panel(values); auto = AutoRes(); budget = 1000.0 / values['vrhz']
+    vr.setting(BY['vrscale']['vr'], p.now)
+    log('panel ready: %s' % values)
+
+    def change(item, v):
+        if v is None or v == values[item['key']]: return
+        values[item['key']] = v; p.note = ''
+        if 'vr' in item: vr.setting(item['vr'], v)
+        if item['key'] in ('vrscale', 'autores'):
+            p.now = values['vrscale']; vr.setting(BY['vrscale']['vr'], p.now); auto.__init__()
+        if not item.get('own') and not ask('set', item['key'], v): p.note = p.t('nosave')
+        log('%s = %s' % (item['key'], v))
+
+    def tap(name):
+        if name == 'defaults':
+            for i in ITEMS:
+                if i['key'] != 'eyeswap': change(i, i['d'])    # which eye is which depends on the panel, not on taste
+        elif name == 'restart':
+            if time.time() - p.sure < 4: p.sure = 0; p.note = p.t('wait'); ask('restart')
+            else: p.sure = time.time(); return
+        elif name: change(BY[name[0]], p.step(BY[name[0]], name[1]))
+        p.sure = 0
+
+    ev = C.create_string_buffer(60)    # VREvent_t, packed to 4: type, device, age, then the data (mouse: x, y, button)
+    poll = C.CFUNCTYPE(C.c_bool, C.c_uint64, C.c_void_p, C.c_uint32)(vr.o[POLL])
+    visible = C.CFUNCTYPE(C.c_bool, C.c_uint64)(vr.o[VISIBLE])
+    dirty, last, t_stat, shown, held, t_rep = True, 0, time.time(), False, None, 0
+    for x in vr.timing(0): last = x.index
+    while True:
+        while poll(main, ev, 60):
+            kind = C.c_uint32.from_buffer(ev, 0).value
+            if kind == 700: log('SteamVR is closing'); return vr.lib.VR_ShutdownInternal()
+            if kind in (300, 301):
+                x, y = C.c_float.from_buffer(ev, 12).value, H - C.c_float.from_buffer(ev, 16).value
+                h = p.hit(x, y)
+                if h != p.hover: p.hover = h; dirty = dirty or bool(vr.live)
+                dev = C.c_uint32.from_buffer(ev, 4).value
+                if dev == vr.hand(1): pointing = 1
+                elif dev == vr.hand(2): pointing = 2
+                if kind == 301 and h:
+                    tap(h); dirty = True; held, t_rep = h, time.time() + .5
+                    vr.over(HAPTIC, (C.c_uint64, C.c_float, C.c_float, C.c_float), main, .02, 80, .5)
+                elif h != held: held = None
+            elif kind == 302: held = None
+            elif kind == 304: p.hover = held = None; dirty = True
+        now = time.time()
+        if isinstance(held, tuple) and BY[held[0]]['kind'] == 'num' and now > t_rep: tap(held); dirty = True; t_rep = now + .12
+        if p.sure and now - p.sure > 4: p.sure = 0; dirty = True
+        if now - t_stat >= 1:
+            fr = vr.timing(last)
+            if len(fr) > 5:
+                span = fr[-1].time - fr[0].time; gpu = sorted(max(x.f[COMP_GPU], x.f[TOTAL_GPU]) for x in fr)[len(fr) * 3 // 4]    # not the average: single values are nonsense while SteamVR stops
+                p.stats = ((len(fr) - 1) / span if span > 0 else 0, gpu, budget); last = fr[-1].index
+                if values['autores']:
+                    n = auto.update(p.now, values['vrscale'], gpu / budget, sum(x.dropped for x in fr), now)
+                    if n != p.now:
+                        log('automatic resolution: %.2f -> %.2f (GPU %.1f ms)' % (p.now, n, gpu)); p.now = n; vr.setting(BY['vrscale']['vr'], n)
+                if vr.live: dirty = True
+                else: p.stats = None
+            t_stat = now
+        v = visible(main)
+        if dirty and (v or not shown): canvas.put(p.draw()); dirty, shown = False, True
+        canvas.tick(); small.tick()
+        # the other hand shows what the headset is busy with, only while the tab is open
+        if v and vr.live and now - t_mon >= 1:
+            t_mon = now; mon.sample(); small.put(mon.draw(p.stats, p.l))
+        dev = vr.hand(3 - pointing) if v and vr.live else None
+        if dev and dev != held_by: held_by = dev if not vr.hold(wrist, dev) else None
+        if bool(dev) != on:
+            on = bool(dev); vr.over(SHOW if on else HIDE, (C.c_uint64,), wrist); log('resource monitor: %s' % ('hand %d, device %d' % (3 - pointing, dev) if on else 'hidden'))
+        time.sleep(.02 if v else .25)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--root']: root()
+    elif sys.argv[1:2] == ['--png']:
+        p = Panel({i['key']: load(i) for i in ITEMS}); p.stats = (72, 6.5, 13.9); p.draw().write_to_png(sys.argv[2])
+        m = Monitor(); time.sleep(.5); m.sample(); m.draw(p.stats, p.l).write_to_png(sys.argv[2].replace('.png', '') + '-monitor.png')
+    else: panel()

@@ -48,6 +48,8 @@ die()  { printf '\n\033[1;31mSTOPPED:\033[0m %s\n' "$*" >&2; exit 1; }
 # quiet LOGNAME command...: long builds go to a log file; on failure the end of it is shown
 quiet() { local log=$W/logs/$1.log; shift; "$@" >> "$log" 2>&1 || { tail -n 25 "$log" >&2; die "that step failed; full log: $log"; }; }
 key()  { (cd "$REPO" && find "$@" -type f ! -name '*.o' ! -name '*.ko' ! -name '*.cmd' ! -name '*.mod*' ! -name 'Module.symvers' ! -name 'modules.order' ! -path '*/__pycache__/*' -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16); }
+# The two JDI panels need different drivers. check_headset saves the name of the panel; Q2_PANEL=jdi or jdi-nvt overrides it for builds without a headset
+panel() { local p=${Q2_PANEL:-$(cat "$W/firmware/panel" 2>/dev/null || true)}; echo "${p:-jdi}"; }
 headset_files() { [ ! -d "$W/firmware/headset" ] || echo +headset; }
 fresh() { [ "$(cat "$W/done/$1" 2>/dev/null)" = "$2" ]; }      # fresh STEP KEY: finished before, with the same input files?
 finished() { echo "$2" > "$W/done/$1"; }
@@ -94,7 +96,7 @@ step_port() { # programs of the quest2-steamos project: its published boot image
 }
 
 step_kernel() {
-  local k; k=$(key linux72/dts linux72/drivers linux72/patches linux72/hollywood-kexec.config linux72/tools/apply_upstream_layer.sh)$LINUX_REV$PORT_KERNEL_REV
+  local k; k=$(key linux72/dts linux72/drivers linux72/patches linux72/hollywood-kexec.config linux72/tools/apply_upstream_layer.sh)$LINUX_REV$PORT_KERNEL_REV$(panel)
   fresh kernel "$k" && return 0
   say "Building Linux 7.2 (the longest step)"
   local S=$W/src/linux O=$W/build/linux Q=arch/arm64/boot/dts/qcom; rm -f "$W/logs/kernel.log"
@@ -103,7 +105,11 @@ step_kernel() {
   quiet kernel git apply "$L72/patches/kexec-over-upstream.patch"
   quiet kernel git apply "$L72/patches/audio-charger-kbuild.patch"
   quiet kernel git apply "$L72/patches/cdsp-bus-vote.patch"
+  quiet kernel git apply "$L72/patches/dsc-one-slice-per-interface.patch"
+  quiet kernel git apply "$L72/patches/keep-scaler-pipes.patch"
   cp "$L72"/dts/* $Q/
+  sed -i "s/\"oculus,hollywood-jdi\"/\"oculus,hollywood-$(panel)\"/" $Q/sm8250-oculus-hollywood.dts
+  grep -q "\"oculus,hollywood-$(panel)\"" $Q/sm8250-oculus-hollywood.dts || die "could not set the display panel in the device tree"
   cp "$L72/hollywood-kexec.config" arch/arm64/configs/
   cp "$L72/drivers/panel-oculus-hollywood-jdi.c" drivers/gpu/drm/panel/
   cp "$L72/drivers/qcom-pm8150l-lcdb.c" drivers/regulator/
@@ -147,7 +153,7 @@ step_module() {
 }
 
 step_stage1() { # busybox, the small ARM tools and the RAM disk
-  local k; k=$(key linux72/stage1/init linux72/tools/q2kexec.c linux72/tools/q2dm.c linux72/tools/q2pin.c linux72/tools/q2map.h linux72/tools/q2camlive-mask-init.patch linux72/rootfs-patches/island/host.c linux72/rootfs-patches/island/shim.c linux72/patches/steamvr-layer-sharpen.patch)$BUSYBOX_SHA$(headset_files)
+  local k; k=$(key linux72/stage1/init linux72/splash linux72/tools/q2kexec.c linux72/tools/q2dm.c linux72/tools/q2pin.c linux72/tools/q2map.h linux72/tools/q2camlive-mask-init.patch linux72/rootfs-patches/island/host.c linux72/rootfs-patches/island/shim.c linux72/rootfs-patches/base/q2vrtex.c linux72/patches/steamvr-layer-sharpen.patch)$BUSYBOX_SHA$(headset_files)
   fresh stage1 "$k" && return 0
   say "Building the start-up RAM disk and tools"; rm -f "$W/logs/stage1.log"
   local BB=$W/build/busybox T=$W/tools S=$W/build/stage1 C=$W/build/q2cam p
@@ -160,6 +166,7 @@ step_stage1() { # busybox, the small ARM tools and the RAM disk
   install -m 755 "$BB/busybox" "$T/busybox"
   quiet stage1 aarch64-linux-gnu-gcc -O2 -static -o "$T/q2kexec" "$L72/tools/q2kexec.c"
   for p in q2dm q2pin; do quiet stage1 aarch64-linux-gnu-gcc -O2 -static -o "$T/$p" "$L72/tools/$p.c"; done
+  quiet stage1 aarch64-linux-gnu-gcc -O2 -static -o "$T/q2splash" "$L72/splash/q2splash.c" -lm
   mkdir -p "$C/image/src"; cp -r "$W/src/port-$PORT_KERNEL_REV/image/src/q2cam" "$C/image/src/"
   quiet stage1 patch -d "$C" -p1 -i "$L72/tools/q2camlive-mask-init.patch"
   for p in q2camlive_main:q2camlive q2blobs:q2blobs q2ctltrack:q2ctltrack; do
@@ -179,7 +186,14 @@ step_stage1() { # busybox, the small ARM tools and the RAM disk
   A=(clang --target=aarch64-linux-gnu -O2 -mno-outline-atomics -fPIC -shared -nostdlib -ffreestanding -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,-s)
   quiet stage1 "${A[@]}" -Wl,-soname,libc.so.6 -o "$V/libc.so.6" "$V/libcstub.c"
   quiet stage1 "${A[@]}" -I"$W/src/vulkan-headers/include" -Wl,-soname,libq2vrdisplay.so -o "$T/libq2vrdisplay.so" "$V/q2vrdisplay.c" "$V/libc.so.6"
-  cp "$T/busybox" "$T/q2kexec" "$T/q2dm" "$S/bin/"; cp "$W"/ramdisk/usr/share/q2fw/a650_{sqe.fw,gmu.bin} "$S/lib/firmware/qcom/"
+  # SteamVR's headset driver, from source: the copy that comes with quest2-steamos is older and does not pass on the head pose of a frame
+  V=$W/build/hmd; rm -rf "$V"; cp -r "$W/src/port-$PORT_KERNEL_REV/image/src/hmd" "$V"
+  A=(--target=aarch64-linux-gnu -O2 -mno-outline-atomics -fno-math-errno -fPIC -shared -nostdlib -ffreestanding -fno-stack-protector -fuse-ld=lld -Wl,-s)
+  quiet stage1 clang "${A[@]}" -Wl,-soname,libc.so.6 -o "$V/libc.so.6" "$V/libcstub.c"
+  quiet stage1 clang++ "${A[@]}" -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc++ -I"$V/stub" -I"$V" -Wl,--version-script="$V/exports.map" -Wl,-soname,driver_q2hmd.so -w -o "$T/driver_q2hmd.so" "$V/driver_q2hmd.cpp" "$V/libc.so.6"
+  # pictures in GPU memory for the Tweaks tab (rootfs-patches/base/files/q2vrtweaks)
+  quiet stage1 clang "${A[@]}" -fno-builtin -I"$W/src/vulkan-headers/include" -Wl,-soname,libq2vrtex.so -o "$T/libq2vrtex.so" "$L72/rootfs-patches/base/q2vrtex.c"
+  cp "$T/busybox" "$T/q2kexec" "$T/q2dm" "$T/q2splash" "$S/bin/"; cp "$W"/ramdisk/usr/share/q2fw/a650_{sqe.fw,gmu.bin} "$S/lib/firmware/qcom/"
   if [ -d "$W/firmware/headset" ]; then     # better: the versions this headset came with
     cp "$W"/firmware/headset/a650_{sqe.fw,gmu.bin} "$S/lib/firmware/qcom/"; cp "$W"/firmware/headset/a650_zap.* "$S/lib/firmware/qcom/sm8250/hollywood/"
   fi
@@ -260,7 +274,10 @@ check_headset() {
   [ "$m" = hollywood ] || die "this is not a Quest 2 (it reports '$m')"
   case "$v" in "$KERNEL_419"*) ;; *) die "this headset runs kernel $v, but this project supports only $KERNEL_419. Nothing was changed";; esac
   on_headset id | grep -q 'uid=0' || die "a root shell (su) is needed on Quest OS"
-  note "Quest 2, kernel $v"
+  local p; p=$(on_headset 'cat /proc/cmdline' | tr ' ' '\n' | sed -n 's/^msm_drm\.dsi_display0=qcom,mdss_dsi_\([A-Za-z0-9_]*\)_4k_.*/\1/p' | head -n 1)
+  case "$p" in jdi) p=jdi ;; jdi_nvt) p=jdi-nvt ;; *) die "this headset has the display panel '${p:-unknown}', and this project has no driver for it. Nothing was changed";; esac
+  mkdir -p "$W/firmware"; echo "$p" > "$W/firmware/panel"
+  note "Quest 2, kernel $v, display panel $p"
   if [ ! -e "$W/firmware/headset/.complete" ]; then
     note "copying audio and GPU firmware from this headset (kept on this PC)"
     local d=$W/firmware/headset f; rm -rf "$d"; mkdir -p "$d.new"

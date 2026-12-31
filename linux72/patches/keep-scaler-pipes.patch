@@ -1,0 +1,20 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+@@ -900,8 +900,15 @@
+ 	 */
+ 	u32 csspp[] = {SSPP_VIG0, SSPP_VIG1, SSPP_VIG2, SSPP_VIG3, SSPP_DMA2, SSPP_DMA3, SSPP_DMA0, SSPP_DMA1};
+ 
++	/*
++	 * Only the Steam Frame's display hardware corrects colour fringes this way.  Older hardware (SM8250: DPU 6.0)
++	 * must keep its VIG pipes: they are the only ones that can scale, and without them every scaled plane is refused.
++	 */
++	bool reserve = dpu_kms->catalog->mdss_ver->core_major_ver >= 9;
++
+ 	for (i = 0; i < PLANAR_CAC_SSPP; i++) {
+-		global_state->sspp_to_crtc_id[csspp[i] - SSPP_NONE] = HIDEN_CAC_SSPP_CRTC;
++		if (reserve)
++			global_state->sspp_to_crtc_id[csspp[i] - SSPP_NONE] = HIDEN_CAC_SSPP_CRTC;
+ 		dpu_kms->cac_pipes[i * 2].sspp = rm->hw_sspp[csspp[i] - SSPP_NONE];
+ 		dpu_kms->cac_pipes[i * 2 + 1].sspp = rm->hw_sspp[csspp[i] - SSPP_NONE];
+ 	}
